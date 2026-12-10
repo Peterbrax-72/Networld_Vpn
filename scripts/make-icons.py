@@ -20,6 +20,7 @@ SYMBOL = ROOT / "branding" / "networld-symbol.png"
 SMALL_CUTOFF = 64
 TAURI = ROOT / "src-tauri" / "icons"
 MSIX = ROOT / "packaging" / "msix" / "Assets"
+ANDROID_RES = ROOT / "packaging" / "android" / "res"
 BG = (11, 18, 32, 255)  # #0b1220 — matches the manifest BackgroundColor
 
 
@@ -70,6 +71,45 @@ def wide(master: Image.Image, w: int, h: int, bg=BG) -> Image.Image:
     art = master.resize((inner, inner), Image.LANCZOS)
     canvas.paste(art, ((w - inner) // 2, (h - inner) // 2), art)
     return canvas
+
+
+def android_icons(master: Image.Image, symbol: Image.Image | None) -> None:
+    """Launcher icons for the APK (copied into the generated project by
+    packaging/android/patch-android-project.py). Without these the app would
+    ship with the generic Tauri icon."""
+    art = symbol if symbol is not None else master
+    legacy = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
+    for dpi, px in legacy.items():
+        d = ANDROID_RES / f"mipmap-{dpi}"
+        d.mkdir(parents=True, exist_ok=True)
+        # plain square icon on the brand background, and a round one
+        sq = square(art, px, pad_ratio=0.14, bg=BG)
+        sq.save(d / "ic_launcher.png")
+        mask = Image.new("L", (px, px), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, px - 1, px - 1), fill=255)
+        rd = Image.new("RGBA", (px, px), (0, 0, 0, 0))
+        rd.paste(sq, (0, 0), mask)
+        rd.save(d / "ic_launcher_round.png")
+        # adaptive foreground: 108dp canvas, artwork inside the 66% safe zone
+        fg_px = int(px * 108 / 48)
+        square(art, fg_px, pad_ratio=0.22).save(d / "ic_launcher_foreground.png")
+    v26 = ANDROID_RES / "mipmap-anydpi-v26"
+    v26.mkdir(parents=True, exist_ok=True)
+    adaptive = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+        '    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n'
+        '    <background android:drawable="@color/ic_launcher_background"/>\n'
+        "</adaptive-icon>\n"
+    )
+    (v26 / "ic_launcher.xml").write_text(adaptive)
+    (v26 / "ic_launcher_round.xml").write_text(adaptive)
+    vals = ANDROID_RES / "values"
+    vals.mkdir(parents=True, exist_ok=True)
+    (vals / "ic_launcher_background.xml").write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+        '    <color name="ic_launcher_background">#0b1220</color>\n</resources>\n'
+    )
 
 
 def main() -> None:
@@ -135,6 +175,9 @@ def main() -> None:
     square(master, 300, bg=BG).save(ROOT / "branding" / "store-icon-300.png")
     wide(master, 2400, 1200).save(ROOT / "branding" / "store-hero-2400x1200.png")
 
+    android_icons(master, symbol)
+
+    print(f"android icons → {ANDROID_RES}")
     print(f"tauri icons  → {TAURI}")
     print(f"msix assets  → {MSIX}")
 

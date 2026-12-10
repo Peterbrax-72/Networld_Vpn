@@ -231,3 +231,15 @@ Logs now show: DNS resolution line, `SSL version: TLS 1.x`, `Server version: SSH
 
 ## SSH handshake diagnostics
 SshTunnel::connect times out after 20s with a hint; Sniff logs "Server did not send an SSH greeting, it sent: ..." if the first line after the 101 isn't SSH-. Sniff has a pass-through unit test (57 tests).
+
+## Audit pass (Dec 2026)
+Fixed:
+- Event bridge (src-tauri/src/lib.rs) died permanently on a broadcast `Lagged` error, freezing the UI and (Android) the VPN sync. Now skips ahead and re-sends status.
+- Disconnect during auto-reconnect was overridden (loop reconnected anyway). `VpnManager.user_epoch` is bumped by user connect/disconnect; the loop stands down.
+- A failed connect step (proxies, split tunnel, validate) left a half tunnel and a stuck/stale status. `connect` -> `connect_impl` -> `connect_steps`; any error now tears down and ends in Error.
+- `.nw` double-click and `networld://` links (declared in the MSIX manifest) did nothing: `VpnManager::import_launch_args`, called at startup and from the single-instance callback.
+- APK had the generic Tauri icon: `scripts/make-icons.py` now writes `packaging/android/res/`, copied in by `patch-android-project.py`.
+- UI re-syncs status/logs when the app returns to the foreground (phone suspends the WebView).
+- Notification Stop action uses an int icon resource (no null Icon).
+CI: new `shell` job (fmt --all + clippy of the Tauri shell on Linux), Dependabot, android-build concurrency.
+Tests: 61 in networld-core. UNVERIFIED here: src-tauri compiles (no webkit in the sandbox; the new CI `shell` job will tell), Android notification/UDPGW/icons on a device.

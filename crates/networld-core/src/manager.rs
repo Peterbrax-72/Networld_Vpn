@@ -19,6 +19,7 @@ use crate::sysproxy::SystemProxyGuard;
 use crate::tun::{TunDevice, TunParams};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
@@ -87,6 +88,9 @@ pub struct VpnManager {
     killswitch: Mutex<KillSwitch>,
     events: broadcast::Sender<ManagerEvent>,
     connect_lock: Mutex<()>,
+    /// Bumped by every user-initiated connect/disconnect, so a running
+    /// auto-reconnect loop knows it has been overruled and stops.
+    user_epoch: AtomicU64,
 }
 
 impl VpnManager {
@@ -123,6 +127,7 @@ impl VpnManager {
             sysproxy: Mutex::new(None),
             events,
             connect_lock: Mutex::new(()),
+            user_epoch: AtomicU64::new(0),
         });
         crate::sysproxy::recover_stale(&mgr.paths.runtime_dir, &mgr.logs);
         mgr.clone().spawn_supervisor();
@@ -172,6 +177,61 @@ impl VpnManager {
             }
         }
         self.save_config().await
+    }
+
+    /// Handles what Windows passes when the app is opened from a `.nw` file
+    /// (double-click) or a `networld://` link, as declared in the MSIX manifest.
+    /// Returns how many configs were imported.
+    pub async fn import_launch_args(&self, args: &[String]) -> usize {
+        let mut imported = 0;
+        for raw in args {
+            let arg = raw.trim().trim_matches('"');
+            let lower = arg.to_ascii_lowercase();
+            let profiles = if lower.starts_with("networld://") {
+                let (ok, errors) = crate::links::parse_bulk(arg);
+                for e in errors {
+                    self.logs.warn("import", format!("Link not imported: {e}"));
+                }
+                ok
+            } else if lower.ends_with(".nw") {
+                let text = match std::fs::metadata(arg) {
+                    Ok(m) if m.len() <= 2 * 1024 * 1024 => std::fs::read_to_string(arg),
+                    Ok(_) => {
+                        self.logs
+                            .warn("import", format!("{arg} is too large for a config"));
+                        continue;
+                    }
+                    Err(e) => Err(e),
+                };
+                match text
+                    .map_err(CoreError::from)
+                    .and_then(|t| crate::links::import_nw(&t, None))
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.logs.warn(
+                            "import",
+                            format!("Could not open {arg}: {e}. Use Import inside the app if it needs a password."),
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                continue;
+            };
+            for p in profiles {
+                if self.upsert_profile(p).await.is_ok() {
+                    imported += 1;
+                }
+            }
+        }
+        if imported > 0 {
+            self.logs.info(
+                "import",
+                format!("Imported {imported} config(s) from the opened file or link"),
+            );
+        }
+        imported
     }
 
     pub async fn delete_profile(&self, id: &str) -> Result<bool> {
@@ -249,7 +309,14 @@ impl VpnManager {
 
     // -- connect / disconnect ---------------------------------------------
 
+    /// User-initiated connect (button, tray, launch). Overrules any running
+    /// auto-reconnect.
     pub async fn connect(self: &Arc<Self>, profile_id: Option<String>) -> Result<()> {
+        self.user_epoch.fetch_add(1, Ordering::SeqCst);
+        self.connect_impl(profile_id).await
+    }
+
+    async fn connect_impl(self: &Arc<Self>, profile_id: Option<String>) -> Result<()> {
         let _guard = self.connect_lock.lock().await;
 
         let (profile, settings) = {
@@ -264,6 +331,25 @@ impl VpnManager {
             (p, cfg.settings.clone())
         };
 
+        // A failed attempt must never leave half a tunnel behind or a status
+        // stuck mid-way ("Starting local proxies", or still "Connected").
+        let result = self.connect_steps(profile, settings).await;
+        if let Err(e) = &result {
+            let state = self.status.read().await.state;
+            if state != ConnectionState::Error {
+                self.logs.error("manager", format!("Connect failed: {e}"));
+                self.disconnect_inner(false).await;
+                {
+                    let mut st = self.status.write().await;
+                    st.hint = e.user_hint().to_string();
+                }
+                self.set_state(ConnectionState::Error, e.to_string()).await;
+            }
+        }
+        result
+    }
+
+    async fn connect_steps(&self, profile: ServerProfile, settings: Settings) -> Result<()> {
         self.disconnect_inner(false).await;
         self.stats.start_session();
 
@@ -499,6 +585,7 @@ impl VpnManager {
     }
 
     pub async fn disconnect(self: &Arc<Self>) -> Result<()> {
+        self.user_epoch.fetch_add(1, Ordering::SeqCst);
         let _guard = self.connect_lock.lock().await;
         self.set_state(ConnectionState::Disconnecting, "Disconnecting")
             .await;
@@ -573,6 +660,8 @@ impl VpnManager {
     }
 
     async fn reconnect_loop(self: Arc<Self>, settings: Settings) {
+        let epoch = self.user_epoch.load(Ordering::SeqCst);
+        let overruled = || self.user_epoch.load(Ordering::SeqCst) != epoch;
         let mut profile_id = self.status.read().await.profile_id.clone();
         let switching = settings.auto_switch_config;
         let per_config = if switching {
@@ -600,7 +689,11 @@ impl VpnManager {
                     settings.reconnect_delay_secs.max(1)
                 };
                 tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                match self.connect(profile_id.clone()).await {
+                // The user pressed Disconnect (or Connect) meanwhile: stand down.
+                if overruled() {
+                    return;
+                }
+                match self.connect_impl(profile_id.clone()).await {
                     Ok(_) => {
                         self.logs.info("manager", "Reconnected successfully");
                         return;
@@ -610,6 +703,9 @@ impl VpnManager {
                         format!("Reconnect attempt {attempt} failed: {e}"),
                     ),
                 }
+            }
+            if overruled() {
+                return;
             }
             if !switching {
                 break;
@@ -716,5 +812,68 @@ mod switch_tests {
         );
         assert_eq!(next_profile_id(&ids, "a", &v(&["a", "b", "c"])), None);
         assert_eq!(next_profile_id(&v(&["a"]), "a", &v(&["a"])), None);
+    }
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+    use crate::config::{ProfileKind, SshProfile};
+
+    fn temp_paths(tag: &str) -> Paths {
+        let dir = std::env::temp_dir().join(format!("networld-test-{tag}-{}", std::process::id()));
+        Paths::at(dir)
+    }
+
+    #[tokio::test]
+    async fn invalid_profile_ends_in_error_not_stuck() {
+        let mgr = VpnManager::new(temp_paths("invalid"));
+        // empty host -> validate() fails after the old tunnel was torn down
+        let p = ServerProfile::new("bad", ProfileKind::Ssh(SshProfile::default()));
+        let id = p.id.clone();
+        mgr.upsert_profile(p).await.unwrap();
+        assert!(mgr.connect(Some(id)).await.is_err());
+        let st = mgr.status().await;
+        assert_eq!(st.state, ConnectionState::Error);
+        assert!(st.socks_port.is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_profile_leaves_state_alone() {
+        let mgr = VpnManager::new(temp_paths("missing"));
+        assert!(mgr.connect(Some("nope".into())).await.is_err());
+        assert_eq!(mgr.status().await.state, ConnectionState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn opening_a_nw_file_imports_it() {
+        let mgr = VpnManager::new(temp_paths("launch"));
+        let p = ServerProfile::new("shared", ProfileKind::Ssh(SshProfile::default()));
+        let blob = crate::links::export_nw(&[p], None).unwrap();
+        let file = std::env::temp_dir().join(format!("nw-launch-{}.nw", std::process::id()));
+        std::fs::write(&file, blob).unwrap();
+        let n = mgr
+            .import_launch_args(&[
+                "--minimized".into(),
+                file.display().to_string(),
+                "not-a-config.txt".into(),
+            ])
+            .await;
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(n, 1);
+        assert!(mgr
+            .config()
+            .await
+            .profiles
+            .iter()
+            .any(|p| p.name == "shared"));
+    }
+
+    #[tokio::test]
+    async fn disconnect_bumps_epoch() {
+        let mgr = VpnManager::new(temp_paths("epoch"));
+        let before = mgr.user_epoch.load(Ordering::SeqCst);
+        mgr.disconnect().await.unwrap();
+        assert!(mgr.user_epoch.load(Ordering::SeqCst) > before);
     }
 }

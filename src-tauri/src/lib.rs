@@ -41,7 +41,15 @@ pub fn run() {
     #[cfg(desktop)]
     {
         builder = builder
-            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+                // A second launch from a .nw file or networld:// link hands its
+                // argument to the instance that is already running.
+                if let Some(state) = app.try_state::<AppState>() {
+                    let manager = state.manager.clone();
+                    tauri::async_runtime::spawn(async move {
+                        manager.import_launch_args(&args).await;
+                    });
+                }
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.show();
                     let _ = w.unminimize();
@@ -72,6 +80,15 @@ pub fn run() {
         #[cfg(desktop)]
         tray::build(app.handle(), manager.clone())?;
         spawn_event_bridge(app.handle().clone(), manager.clone());
+        // Opened by double-clicking a .nw file or a networld:// link.
+        #[cfg(desktop)]
+        {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            let m = manager.clone();
+            tauri::async_runtime::spawn(async move {
+                m.import_launch_args(&args).await;
+            });
+        }
         spawn_autoconnect(app.handle().clone(), manager);
 
         // Launching with --minimized (autostart) keeps the window hidden.
@@ -135,13 +152,26 @@ pub fn run() {
 }
 
 /// Forward core events (status, stats, log lines) to the WebView.
+///
+/// A broadcast receiver reports `Lagged` when it falls behind (a busy WebView,
+/// an Android app in the background). That must NOT end the loop: it would
+/// freeze the UI for good and, on Android, stop the VPN from ever following the
+/// connection state. On lag we skip ahead and re-send the current status.
 fn spawn_event_bridge(app: tauri::AppHandle, manager: Arc<VpnManager>) {
+    use tokio::sync::broadcast::error::RecvError;
+
     let mut events = manager.subscribe();
     let handle = app.clone();
+    let mgr = manager.clone();
     #[cfg(target_os = "android")]
     let manager_for_vpn = manager.clone();
     tauri::async_runtime::spawn(async move {
-        while let Ok(evt) = events.recv().await {
+        loop {
+            let evt = match events.recv().await {
+                Ok(e) => e,
+                Err(RecvError::Lagged(_)) => ManagerEvent::Status(mgr.status().await),
+                Err(RecvError::Closed) => break,
+            };
             match evt {
                 ManagerEvent::Status(s) => {
                     #[cfg(target_os = "android")]
@@ -160,8 +190,15 @@ fn spawn_event_bridge(app: tauri::AppHandle, manager: Arc<VpnManager>) {
 
     let mut logs = manager.logs.subscribe();
     tauri::async_runtime::spawn(async move {
-        while let Ok(entry) = logs.recv().await {
-            let _ = app.emit(EVT_LOG, entry);
+        loop {
+            match logs.recv().await {
+                Ok(entry) => {
+                    let _ = app.emit(EVT_LOG, entry);
+                }
+                // Dropped some lines under load: keep going with the newest.
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            }
         }
     });
 }

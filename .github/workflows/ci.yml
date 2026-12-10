@@ -43,6 +43,45 @@ jobs:
       - name: Tests
         run: cargo test -p networld-core --all-targets
 
+  # The Tauri shell (commands, tray, event bridge) used to be compiled only by
+  # the 75-minute Windows job. Check it here on Linux so a typo in
+  # src-tauri/ fails in a couple of minutes. (Android-only and Windows-only
+  # modules are still covered by their own workflows.)
+  shell:
+    name: Tauri shell (clippy on Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libssl-dev build-essential pkg-config
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Format check (whole workspace)
+        run: cargo fmt --all -- --check
+
+      # tauri::generate_context! needs the front-end dist folder to exist.
+      - name: Stub the front-end bundle
+        run: |
+          mkdir -p dist
+          echo '<!doctype html><title>stub</title>' > dist/index.html
+
+      - name: Clippy
+        run: cargo clippy -p networld-vpn --all-targets
+
   frontend:
     name: Front-end (typecheck · build)
     runs-on: ubuntu-latest

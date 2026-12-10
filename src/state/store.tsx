@@ -125,6 +125,22 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     };
   }, [reload, toast]);
 
+  // A phone suspends the WebView in the background and events sent meanwhile
+  // are lost. Re-sync status and the log when the app comes back to the front.
+  useEffect(() => {
+    const resync = () => {
+      if (document.visibilityState !== "visible") return;
+      void reload().catch(() => {});
+      void api.getLogs().then(setLogs).catch(() => {});
+    };
+    document.addEventListener("visibilitychange", resync);
+    window.addEventListener("focus", resync);
+    return () => {
+      document.removeEventListener("visibilitychange", resync);
+      window.removeEventListener("focus", resync);
+    };
+  }, [reload]);
+
   // Apply the accent colour chosen in Settings.
   useEffect(() => {
     if (config?.settings) {
